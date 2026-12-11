@@ -109,21 +109,53 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
-/// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
-/// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
-/// says the pool's most used.
-fn pool_bytes() -> u64 {
-    let mb = std::env::var("LARP_RT_POSITIONS_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+/// Parse an explicit `LARP_RT_POSITIONS_MB` value (MiB, 1 to 4095: a pool offset is a dword).
+fn parse_pool_mb_override(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&mb| (1..4096).contains(&mb))
-        .unwrap_or(POOL_MB);
-    mb << 20
 }
 
-/// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is 36 bytes a
+/// Explicit `LARP_RT_POSITIONS_MB` override from the environment, if valid.
+fn pool_mb_override() -> Option<u64> {
+    parse_pool_mb_override(std::env::var("LARP_RT_POSITIONS_MB").ok().as_deref())
+}
+
+/// Default positions' pool size in MiB when `LARP_RT_POSITIONS_MB` is unset or invalid.
+/// Reserved (`sparse = true`) pools only map [`POOL_CHUNK`] chunks on demand and stay at
+/// [`POOL_MB`]. Whole-committed pools (`sparse = false`) on adapters reporting `<= 8 GiB`
+/// dedicated VRAM (`1..=SMALL_VRAM_BYTES`; `0` means unknown) use [`POOL_MB_SMALL_NON_SPARSE`]
+/// to avoid committing 512 MiB of physical VRAM upfront.
+fn default_pool_mb(sparse: bool, dedicated_vram_bytes: u64) -> u64 {
+    if !sparse && (1..=SMALL_VRAM_BYTES).contains(&dedicated_vram_bytes) {
+        POOL_MB_SMALL_NON_SPARSE
+    } else {
+        POOL_MB
+    }
+}
+
+/// The pool's size in bytes from an optional `LARP_RT_POSITIONS_MB` override, whether the pool
+/// is sparse, and the adapter's dedicated VRAM (`0` when unknown). The triangles alive are not
+/// known before a run counts them; the report says the pool's most used.
+fn resolve_pool_bytes(
+    override_mb: Option<u64>,
+    sparse: bool,
+    dedicated_vram_bytes: u64,
+) -> u64 {
+    override_mb.unwrap_or_else(|| default_pool_mb(sparse, dedicated_vram_bytes)) << 20
+}
+
+/// Default positions' pool size in MiB when sparse, on `> 8 GiB` VRAM adapters, or when
+/// dedicated VRAM is unknown (`0`). Not measured: the triangles alive (a copy is 36 bytes a
 /// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
 const POOL_MB: u64 = 512;
+
+/// Default positions' pool size in MiB when committed whole (`Sparse::new` unavailable, e.g.
+/// under `LARP_WINE_NO_SPARSE=1`) on adapters with `<= 8 GiB` dedicated VRAM.
+const POOL_MB_SMALL_NON_SPARSE: u64 = 256;
+
+/// Physical dedicated VRAM threshold (`8 GiB`) at or below which a whole-committed positions'
+/// pool uses [`POOL_MB_SMALL_NON_SPARSE`].
+const SMALL_VRAM_BYTES: u64 = 8 << 30;
 
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
@@ -247,13 +279,16 @@ fn make_ready() -> Option<Ready> {
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;
-    let size = pool_bytes();
-    let Some(copies) = make_copies(&host.device, size) else {
-        tracing::warn!(
-            mb = size >> 20,
-            "host ray tracing: the positions' pool or passes could not be made (its size: LARP_RT_POSITIONS_MB)"
-        );
-        return None;
+    let override_mb = pool_mb_override();
+    let (copies, size) = match make_copies(host, override_mb) {
+        Ok(ok) => ok,
+        Err(size) => {
+            tracing::warn!(
+                mb = size >> 20,
+                "host ray tracing: the positions' pool or passes could not be made (its size: LARP_RT_POSITIONS_MB)"
+            );
+            return None;
+        }
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
     let dwords = COUNTS_DWORDS;
@@ -285,27 +320,38 @@ fn make_ready() -> Option<Ready> {
 /// pool is a reserved buffer ([`Sparse`], chunks of [`POOL_CHUNK`]): a run uses what its
 /// triangles need of it, and its offsets stay where they are. Where one cannot be made it is
 /// made whole.
-fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
-    let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
-    let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
-    let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
+fn make_copies(host: &crate::host::Host, override_mb: Option<u64>) -> Result<(Copies, u64), u64> {
+    let sparse_size = resolve_pool_bytes(override_mb, true, 0);
+    let triangles = pass(&host.device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT).ok_or(sparse_size)?;
+    let copy = pass(&host.device, "copies of positions", COPY, &COPY_ROOT).ok_or(sparse_size)?;
+    let instances = pass(&host.device, "instances with their copies", INSTANCES, &INSTANCES_ROOT).ok_or(sparse_size)?;
     const WHAT: &str = "ray tracing positions' pool";
-    let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
-    let pool = match &sparse {
+    let sparse = Sparse::new(sparse_size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
+    let (pool, size) = match &sparse {
         Some(s) => {
-            crate::host::note_buffer(WHAT, s.resource(), size);
-            s.resource().clone()
+            crate::host::note_buffer(WHAT, s.resource(), sparse_size);
+            (s.resource().clone(), sparse_size)
         }
         None => {
             crate::sparse::whole(Class::Positions);
-            buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WHAT)?
+            let dedicated_vram = host.adapter_memory();
+            let whole_size = resolve_pool_bytes(override_mb, false, dedicated_vram);
+            let buf = buffer(whole_size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WHAT).ok_or(whole_size)?;
+            if override_mb.is_none() && whole_size != sparse_size {
+                tracing::info!(
+                    mb = whole_size >> 20,
+                    vram_mb = dedicated_vram >> 20,
+                    "host ray tracing: whole-committed positions' pool scaled for <= 8 GiB VRAM adapter (override with LARP_RT_POSITIONS_MB)"
+                );
+            }
+            (buf, whole_size)
         }
     };
     crate::host::name(&pool, || "host ray tracing: the positions' pool".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+    Ok((Copies { _pool: pool, gpu, triangles, copy, instances }, size))
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -5102,5 +5148,69 @@ mod tests {
         assert_eq!(fast_trace_flags(2, false, 0x0), 0x4);
         // asked already: unchanged (not counted)
         assert_eq!(fast_trace_flags(1, false, 0x4), 0x4);
+    }
+}
+
+#[cfg(test)]
+mod pool_size_tests {
+    use super::{
+        POOL_MB, POOL_MB_SMALL_NON_SPARSE, SMALL_VRAM_BYTES, default_pool_mb,
+        parse_pool_mb_override, resolve_pool_bytes,
+    };
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn sparse_pool_always_defaults_to_512_mib_regardless_of_vram() {
+        assert_eq!(default_pool_mb(true, 6_141 * MIB), POOL_MB);
+        assert_eq!(default_pool_mb(true, 8 * GIB), POOL_MB);
+        assert_eq!(default_pool_mb(true, 12 * GIB), POOL_MB);
+        assert_eq!(default_pool_mb(true, 0), POOL_MB);
+    }
+
+    #[test]
+    fn non_sparse_pool_defaults_to_256_mib_on_8_gib_or_less() {
+        assert_eq!(default_pool_mb(false, 6_141 * MIB), POOL_MB_SMALL_NON_SPARSE);
+        assert_eq!(default_pool_mb(false, 7_900 * MIB), POOL_MB_SMALL_NON_SPARSE);
+        assert_eq!(default_pool_mb(false, 8_192 * MIB), POOL_MB_SMALL_NON_SPARSE);
+        assert_eq!(default_pool_mb(false, SMALL_VRAM_BYTES), POOL_MB_SMALL_NON_SPARSE);
+        assert_eq!(POOL_MB_SMALL_NON_SPARSE, 256);
+    }
+
+    #[test]
+    fn non_sparse_pool_stays_512_mib_above_8_gib_or_when_vram_unknown() {
+        assert_eq!(default_pool_mb(false, SMALL_VRAM_BYTES + 1), POOL_MB);
+        assert_eq!(default_pool_mb(false, 10 * GIB), POOL_MB);
+        assert_eq!(default_pool_mb(false, 12 * GIB), POOL_MB);
+        assert_eq!(default_pool_mb(false, 0), POOL_MB);
+    }
+
+    #[test]
+    fn explicit_env_override_wins_for_both_sparse_and_non_sparse() {
+        assert_eq!(parse_pool_mb_override(Some("128")), Some(128));
+        assert_eq!(parse_pool_mb_override(Some(" 384 ")), Some(384));
+        assert_eq!(parse_pool_mb_override(Some("1")), Some(1));
+        assert_eq!(parse_pool_mb_override(Some("4095")), Some(4095));
+        assert_eq!(parse_pool_mb_override(Some("0")), None);
+        assert_eq!(parse_pool_mb_override(Some("4096")), None);
+        assert_eq!(parse_pool_mb_override(Some("invalid")), None);
+        assert_eq!(parse_pool_mb_override(Some("")), None);
+        assert_eq!(parse_pool_mb_override(None), None);
+
+        // Explicit override takes precedence on both sparse and non-sparse pools across all VRAM sizes.
+        assert_eq!(resolve_pool_bytes(Some(128), true, 6_141 * MIB), 128 * MIB);
+        assert_eq!(resolve_pool_bytes(Some(128), false, 6_141 * MIB), 128 * MIB);
+        assert_eq!(resolve_pool_bytes(Some(512), false, 6_141 * MIB), 512 * MIB);
+        assert_eq!(resolve_pool_bytes(Some(512), false, 8 * GIB), 512 * MIB);
+        assert_eq!(resolve_pool_bytes(Some(1024), true, 12 * GIB), 1024 * MIB);
+        assert_eq!(resolve_pool_bytes(Some(1024), false, 12 * GIB), 1024 * MIB);
+
+        // Unset override falls through to default_pool_mb.
+        assert_eq!(resolve_pool_bytes(None, true, 6_141 * MIB), 512 * MIB);
+        assert_eq!(resolve_pool_bytes(None, false, 6_141 * MIB), 256 * MIB);
+        assert_eq!(resolve_pool_bytes(None, false, 8 * GIB), 256 * MIB);
+        assert_eq!(resolve_pool_bytes(None, false, 12 * GIB), 512 * MIB);
+        assert_eq!(resolve_pool_bytes(None, false, 0), 512 * MIB);
     }
 }

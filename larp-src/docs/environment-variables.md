@@ -146,6 +146,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_FEED_ON_STALL` | `0`, `report`, `1` | off | Logs eligible runtime-owned stalls with `report`; `1` also feeds the title watchdog during those stalls. |
 | `LARP_TILED_SHADOWS` | `pairs` | unset | Tries an alternate lane-pair translation for selected tiled-shadow shaders. |
 | `LARP_WATER_CLEAR` | `0`, `1` | `1` | Clears the shallow-water simulation targets on the GPU. `0` disables the fix. |
+| `LARP_RT_POSITIONS_MB` | `<1..4095>` (MiB) | `512` (`256` when committed whole on `<= 8 GiB` VRAM GPUs) | Size of the host ray-tracing triangle positions' pool in MiB. Reserved (sparse) pools stay at 512 MiB and map 1 MiB chunks on demand; whole-committed fallback pools (such as under `LARP_WINE_NO_SPARSE=1` or `LARP_RT_WHOLE=1`) default to 256 MiB on adapters with `<= 8 GiB` dedicated VRAM. |
 | `LARP_MOTION_BLUR_ZERO` | `0`, `1` | `0` | `1` restores the game's zero-blur path instead of using the minimum blur value. |
 | `LARP_AUDIO_PRIORITY` | `0`, `1` | `1` | Elevates audio worker thread to MMCSS `"Pro Audio"` + `THREAD_PRIORITY_TIME_CRITICAL`. |
 | `LARP_AUDIO_BUFFER_MS` | `<ms>` (`<= 500`) | `60` | PCM buffer decoded ahead per XMA ring; `LARP_XMA_HOLD_MS` (default `50`) holds starvation recovery briefly before cold reset; `LARP_XMA_REFILL=0|1` refills XMA buffers on read. |
