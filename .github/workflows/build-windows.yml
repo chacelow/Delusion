@@ -1,0 +1,65 @@
+name: build-windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.98.1
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal
+          rustup default 1.98.1
+          rustc --version
+
+      - name: Locate or fetch dxc
+        shell: pwsh
+        run: |
+          $kits = "C:\Program Files (x86)\Windows Kits\10\bin"
+          $dxc = Get-ChildItem -Path $kits -Recurse -Filter dxc.exe -ErrorAction SilentlyContinue |
+                 Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+          if (-not $dxc) {
+            $zip = Join-Path $env:RUNNER_TEMP 'dxc.zip'
+            $url = 'https://github.com/microsoft/DirectXShaderCompiler/releases/latest/download/dxc_2025_07_14.zip'
+            try { Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing }
+            catch {
+              $rel = Invoke-RestMethod 'https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/latest'
+              $asset = $rel.assets | Where-Object { $_.name -like 'dxc*.zip' } | Select-Object -First 1
+              Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip -UseBasicParsing
+            }
+            Expand-Archive $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'dxc') -Force
+            $dxc = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'dxc') -Recurse -Filter dxc.exe | Select-Object -First 1
+          }
+          Write-Host "dxc: $($dxc.FullName)"
+          $dir = Split-Path $dxc.FullName
+          Add-Content -Path $env:GITHUB_PATH -Value $dir
+          & $dxc.FullName --version
+
+      - name: Build larp
+        working-directory: larp-src
+        shell: pwsh
+        run: |
+          cargo build --release -p larp 2>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Collect artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item larp-src\target\release\larp.exe out\larp.exe
+          Get-Item out\larp.exe | Select-Object Name, Length
+          (Get-FileHash out\larp.exe -Algorithm SHA256).Hash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-exe
+          path: out/larp.exe
+          if-no-files-found: error
