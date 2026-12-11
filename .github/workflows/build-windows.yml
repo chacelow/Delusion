@@ -1,6 +1,9 @@
 name: build-windows
 
 on:
+  push:
+    branches:
+      - 'perf/**'
   workflow_dispatch:
 
 permissions:
