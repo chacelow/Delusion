@@ -14138,6 +14138,15 @@ impl Host {
         unsafe { adapter.GetDesc() }.ok().map(|d| d.VendorId)
     }
 
+    /// The adapter's dedicated VRAM in bytes, as the driver reports it; `0` when unknown.
+    pub(crate) fn adapter_memory(&self) -> u64 {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map(|d| d.DedicatedVideoMemory as u64)
+            .unwrap_or(0)
+    }
+
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
